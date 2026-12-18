@@ -125,6 +125,74 @@ class _PRGDIR(ctypes.Structure):
     _fields_ = [("prg_data", c_char * 8192)]
 
 
+# fwlib32.h declares these fields as "long", but the fwlib builds read and write them
+# as 32-bit values (checked by disassembling libfwlib32-linux-x64.so.1.0.5), so they
+# are c_int32 here, like _ODBM.mcr_val above.
+
+class _LOADELM(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_int32),
+        ("dec", c_short),
+        ("unit", c_short),
+        ("name", c_char),
+        ("suff1", c_char),
+        ("suff2", c_char),
+        ("reserve", c_char),
+    ]
+
+
+class _ODBSVLOAD(ctypes.Structure):
+    _fields_ = [("svload", _LOADELM)]
+
+
+class _ODBSPLOAD(ctypes.Structure):
+    _fields_ = [("spload", _LOADELM), ("spspeed", _LOADELM)]
+
+
+class _ODBACT(ctypes.Structure):
+    _fields_ = [("dummy", c_short * 2), ("data", ctypes.c_int32)]
+
+
+class _ODBTOFS(ctypes.Structure):
+    _fields_ = [("datano", c_short), ("type", c_short), ("data", ctypes.c_int32)]
+
+
+class _ODBALMMSG2(ctypes.Structure):
+    _fields_ = [
+        ("alm_no", ctypes.c_int32),
+        ("type", c_short),
+        ("axis", c_short),
+        ("dummy", c_short),
+        ("msg_len", c_short),
+        ("alm_msg", c_char * 64),
+    ]
+
+
+class _ODBALMMSG(ctypes.Structure):
+    _fields_ = [
+        ("alm_no", ctypes.c_int32),
+        ("type", c_short),
+        ("axis", c_short),
+        ("dummy", c_short),
+        ("msg_len", c_short),
+        ("alm_msg", c_char * 32),
+    ]
+
+
+class _MODALAUX(ctypes.Structure):
+    _fields_ = [("aux_data", ctypes.c_int32), ("flag1", c_char), ("flag2", c_char)]
+
+
+class _ODBMDLUnion(ctypes.Union):
+    # Only "aux" is read (the T code). raux2 makes the buffer as large as the
+    # biggest fwlib build's union (raux2[MAX_AXIS], MAX_AXIS up to 96).
+    _fields_ = [("g_rdata", c_char * 35), ("aux", _MODALAUX), ("raux2", _MODALAUX * 96)]
+
+
+class _ODBMDL(ctypes.Structure):
+    _fields_ = [("datano", c_short), ("type", c_short), ("modal", _ODBMDLUnion)]
+
+
 # --------------------------------------------------------------------------------------
 # FOCAS2 driver class
 # --------------------------------------------------------------------------------------
@@ -207,6 +275,30 @@ class FOCAS2(AbstractDevice):
             read_pmc_range section, data_type, start, end, length
                                      -> "value": the PMC value (data_type 0=char,
                                         1=short, 2=long, 3=float, 4=double)
+            read_servo_load          -> "value": servo load meter in percent per axis,
+                                        e.g. {"X": 12.0, "Y": 8.5, "Z": 31.0}
+            read_spindle_load [spindle]
+                                     -> "value": {"S1": {"load": percent, "speed": motor
+                                        rpm}, ...}; spindle (1 = first) keeps only that one
+            read_feed_speed          -> "value": {"feed": actual feed rate (cnc_actf, in the
+                                        CNC's feed unit), "spindle_speed": actual rpm}
+            read_tool_offset number, type, decimals
+                                     -> "value": the offset, "raw": the CNC integer (value
+                                        = raw / 10^decimals). type is the FOCAS cnc_rdtofs
+                                        type: on a mill with offset memory C, 0 = radius
+                                        wear, 1 = radius geometry, 2 = length wear, 3 =
+                                        length geometry (lathe types differ). decimals is
+                                        the machine's least input increment: 3 = 0.001 mm
+                                        (IS-B metric), 4 = 0.0001 mm (IS-C metric) or
+                                        0.0001 in (IS-B inch), 5 = 0.00001 in (IS-C inch).
+                                        It has no default: a wrong one scales offsets 10x
+            read_alarms              -> "value": [{"number", "type", "axis", "message"}]
+                                        for up to 17 active alarms, [] when none; messages
+                                        are decoded as ASCII
+            read_current_tool        -> "value": the modal T code (the last T commanded:
+                                        with tool pre-staging that is the next tool, not
+                                        the one in the spindle; a lathe T code includes
+                                        the offset number, e.g. 101)
             get_filenames [directory="//CNC_MEM/USER/PATH1/PART_PROGRAMS"]
                                      -> sets directory as the current directory, then
                                         "value": list of program names
@@ -218,10 +310,17 @@ class FOCAS2(AbstractDevice):
             set_current_directory directory
             program_download program_path, program_data_base64
                                      -> {"status": "ok"}
+            write_tool_offset number, type, value, decimals
+                                     -> {"status": "ok", "raw": the integer written}; sets
+                                        the offset to value (not added to it); number,
+                                        type and decimals as for read_tool_offset
 
         Errors raise: 400 for missing args, args that are not a JSON object, an
-        unknown status field, program_data_base64 that is not valid base64, or an
-        unknown command; 503 when the CNC does not respond or the FOCAS handle is
+        unknown status field, program_data_base64 that is not valid base64, a spindle
+        out of range, a tool offset number/type/decimals that is not a whole number
+        in range, an offset value that does not fit in 32 bits, or an unknown
+        command (an offset value the CNC itself rejects, e.g. over its maximum wear,
+        is a FOCAS error: 500); 503 when the CNC does not respond or the FOCAS handle is
         lost; 500 for any other FOCAS error code, a numeric arg that is not a
         number, and for wait_for_cnc: alarm, e-stop or timeout.
         """
@@ -330,6 +429,58 @@ class FOCAS2(AbstractDevice):
                     value=args["value"],
                 )
                 return json.dumps({"status": "ok"})
+
+            # ---- Load meters, feed/speed, tool offsets, alarms ----
+            if command_name == "read_servo_load":
+                self._ensure_connected()
+                return json.dumps({"status": "ok", "value": self._read_servo_load()})
+
+            if command_name == "read_spindle_load":
+                # args (optional): {"spindle": 1}
+                spindle = args.get("spindle")
+                self._ensure_connected()
+                spindles = self._read_spindle_load()
+                if spindle not in (None, ""):
+                    names = list(spindles)
+                    index = int(spindle)
+                    if not 1 <= index <= len(names):
+                        raise BadRequestException(f"spindle must be 1-{len(names)}, got {spindle}")
+                    spindles = {names[index - 1]: spindles[names[index - 1]]}
+                return json.dumps({"status": "ok", "value": spindles})
+
+            if command_name == "read_feed_speed":
+                self._ensure_connected()
+                return json.dumps({"status": "ok", "value": self._read_feed_speed()})
+
+            if command_name == "read_tool_offset":
+                # args: {"number": 1, "type": 2, "decimals": 3}
+                number = self._int_arg(args, "number", 1, 32767)
+                offset_type = self._int_arg(args, "type", 0, 32767)
+                decimals = self._int_arg(args, "decimals", 0, 9)
+                self._ensure_connected()
+                raw = self._read_tool_offset(number, offset_type)
+                return json.dumps({"status": "ok", "value": raw / (10 ** decimals), "raw": raw})
+
+            if command_name == "write_tool_offset":
+                # args: {"number": 1, "type": 2, "value": -0.012, "decimals": 3}
+                number = self._int_arg(args, "number", 1, 32767)
+                offset_type = self._int_arg(args, "type", 0, 32767)
+                decimals = self._int_arg(args, "decimals", 0, 9)
+                value = float(self._require(args, "value"))
+                raw = round(value * (10 ** decimals))
+                if not -(2 ** 31) <= raw < 2 ** 31:
+                    raise BadRequestException(f"Offset value {value} does not fit in 32 bits")
+                self._ensure_connected()
+                self._write_tool_offset(number, offset_type, raw)
+                return json.dumps({"status": "ok", "raw": raw})
+
+            if command_name == "read_alarms":
+                self._ensure_connected()
+                return json.dumps({"status": "ok", "value": self._read_alarms()})
+
+            if command_name == "read_current_tool":
+                self._ensure_connected()
+                return json.dumps({"status": "ok", "value": self._read_t_code()})
 
             # ---- Program file operations (directory + upload/download) ----
             if command_name == "get_filenames":
@@ -608,9 +759,45 @@ class FOCAS2(AbstractDevice):
         fw.cnc_rdprogdir.argtypes = [c_ushort, c_short, c_long, c_long, c_ushort, POINTER(_PRGDIR)]
         fw.cnc_rdprogdir.restype = c_short
 
+        # Load meters, actual feed/speed, tool offsets, alarm messages, modal T code:
+        # cnc_rdsvmeter(ushort, short*, ODBSVLOAD*) -> short
+        fw.cnc_rdsvmeter.argtypes = [c_ushort, POINTER(c_short), POINTER(_ODBSVLOAD)]
+        fw.cnc_rdsvmeter.restype = c_short
+
+        # cnc_rdspmeter(ushort, short, short*, ODBSPLOAD*) -> short
+        fw.cnc_rdspmeter.argtypes = [c_ushort, c_short, POINTER(c_short), POINTER(_ODBSPLOAD)]
+        fw.cnc_rdspmeter.restype = c_short
+
+        # cnc_actf / cnc_acts(ushort, ODBACT*) -> short
+        fw.cnc_actf.argtypes = [c_ushort, POINTER(_ODBACT)]
+        fw.cnc_actf.restype = c_short
+        fw.cnc_acts.argtypes = [c_ushort, POINTER(_ODBACT)]
+        fw.cnc_acts.restype = c_short
+
+        # cnc_rdtofs(ushort, short, short, short, ODBTOFS*) -> short
+        fw.cnc_rdtofs.argtypes = [c_ushort, c_short, c_short, c_short, POINTER(_ODBTOFS)]
+        fw.cnc_rdtofs.restype = c_short
+
+        # cnc_wrtofs(ushort, short, short, short, long) -> short
+        fw.cnc_wrtofs.argtypes = [c_ushort, c_short, c_short, c_short, c_long]
+        fw.cnc_wrtofs.restype = c_short
+
+        # cnc_rdalmmsg2 / cnc_rdalmmsg(ushort, short, short*, ODBALMMSG2* / ODBALMMSG*) -> short
+        fw.cnc_rdalmmsg2.argtypes = [c_ushort, c_short, POINTER(c_short), POINTER(_ODBALMMSG2)]
+        fw.cnc_rdalmmsg2.restype = c_short
+        fw.cnc_rdalmmsg.argtypes = [c_ushort, c_short, POINTER(c_short), POINTER(_ODBALMMSG)]
+        fw.cnc_rdalmmsg.restype = c_short
+
+        # cnc_modal(ushort, short, short, ODBMDL*) -> short
+        fw.cnc_modal.argtypes = [c_ushort, c_short, c_short, POINTER(_ODBMDL)]
+        fw.cnc_modal.restype = c_short
+
     # FOCAS return codes that mean the library handle is no longer usable.
     _EW_HANDLE = -8
     _EW_SOCKET = -16
+    # FOCAS return codes for a function this CNC series does not have.
+    _EW_FUNC = 1
+    _EW_VERSION = -7
 
     def _ret_check(self, ret: int, function: str) -> None:
         # In FOCAS, 0 is generally EW_OK.
@@ -741,6 +928,140 @@ class FOCAS2(AbstractDevice):
         pmc_data = _IODBPMC(c_short(section), c_short(data_type), c_short(start), c_short(end), u)
         ret = self._fwlib.pmc_wrpmcrng(self._handle, c_short(length), byref(pmc_data))
         self._ret_check(ret, "pmc_wrpmcrng")
+
+    # --------------------------------------------------------------------------------------
+    # Private: load meters, feed/speed, tool offsets, alarms, T code
+    # --------------------------------------------------------------------------------------
+
+    _MAX_AXIS = 32      # MAX_AXIS in fwlib32.h for the Ethernet library
+    _MAX_SPINDLE = 8    # MAX_SPINDLE in the same build
+    _MAX_ALARMS = 17    # cnc_rdalmmsg2 returns at most 17 messages per call
+    _MODAL_T_CODE = 108  # cnc_modal type for the T code
+
+    @staticmethod
+    def _scale(data: int, dec: int) -> float:
+        """A FOCAS value with its decimal position applied: data * 10^-dec."""
+        return float(data) / (10 ** dec) if 0 < dec < 10 else float(data)
+
+    @staticmethod
+    def _loadelm_name(elem: _LOADELM, fallback: str) -> str:
+        """Axis/spindle name from a LOADELM (name + suffixes, e.g. "X" or "S1")."""
+        raw = elem.name + elem.suff1 + elem.suff2
+        name = raw.replace(b"\x00", b"").decode("ascii", errors="replace").strip()
+        return name or fallback
+
+    def _int_arg(self, args: dict, key: str, low: int, high: int) -> int:
+        """A required whole-number arg in low..high, or BadRequestException (HTTP 400)."""
+        raw = self._require(args, key)
+        try:
+            number = float(raw)
+        except (TypeError, ValueError):
+            raise BadRequestException(f"'{key}' must be a whole number, got {raw!r}")
+        if not number.is_integer() or not low <= number <= high:
+            raise BadRequestException(f"'{key}' must be a whole number from {low} to {high}, got {raw!r}")
+        return int(number)
+
+    def _read_servo_load(self) -> dict:
+        """Servo load meter per axis, in percent: {"X": 12.0, ...}."""
+        self._ensure_connected()
+        count = c_short(self._MAX_AXIS)
+        meters = (_ODBSVLOAD * self._MAX_AXIS)()
+        ret = self._fwlib.cnc_rdsvmeter(self._handle, byref(count), meters)
+        self._ret_check(ret, "cnc_rdsvmeter")
+        loads = {}
+        for i in range(min(int(count.value), self._MAX_AXIS)):
+            elem = meters[i].svload
+            name = self._loadelm_name(elem, f"axis{i + 1}")
+            if name in loads:
+                name = f"{name}_{i + 1}"
+            loads[name] = self._scale(elem.data, elem.dec)
+        return loads
+
+    def _read_spindle_load(self) -> dict:
+        """Spindle load meter (percent) and motor speed (rpm): {"S1": {"load", "speed"}, ...}."""
+        self._ensure_connected()
+        count = c_short(self._MAX_SPINDLE)
+        meters = (_ODBSPLOAD * self._MAX_SPINDLE)()
+        # type -1 = load meter and motor speed
+        ret = self._fwlib.cnc_rdspmeter(self._handle, c_short(-1), byref(count), meters)
+        self._ret_check(ret, "cnc_rdspmeter")
+        spindles = {}
+        for i in range(min(int(count.value), self._MAX_SPINDLE)):
+            load, speed = meters[i].spload, meters[i].spspeed
+            name = self._loadelm_name(load, f"S{i + 1}")
+            if name in spindles:
+                name = f"{name}_{i + 1}"
+            spindles[name] = {
+                "load": self._scale(load.data, load.dec),
+                "speed": self._scale(speed.data, speed.dec),
+            }
+        return spindles
+
+    def _read_feed_speed(self) -> dict:
+        """Actual feed rate (cnc_actf) and actual spindle speed (cnc_acts)."""
+        self._ensure_connected()
+        feed = _ODBACT()
+        ret = self._fwlib.cnc_actf(self._handle, byref(feed))
+        self._ret_check(ret, "cnc_actf")
+        speed = _ODBACT()
+        ret = self._fwlib.cnc_acts(self._handle, byref(speed))
+        self._ret_check(ret, "cnc_acts")
+        return {"feed": int(feed.data), "spindle_speed": int(speed.data)}
+
+    def _read_tool_offset(self, number: int, offset_type: int) -> int:
+        """One tool offset as the CNC stores it (an integer in the input increment)."""
+        self._ensure_connected()
+        tofs = _ODBTOFS()
+        ret = self._fwlib.cnc_rdtofs(
+            self._handle, c_short(number), c_short(offset_type), c_short(ctypes.sizeof(_ODBTOFS)), byref(tofs)
+        )
+        self._ret_check(ret, "cnc_rdtofs")
+        return int(tofs.data)
+
+    def _write_tool_offset(self, number: int, offset_type: int, raw: int) -> None:
+        """Set one tool offset to raw (an integer in the input increment)."""
+        self._ensure_connected()
+        ret = self._fwlib.cnc_wrtofs(
+            self._handle, c_short(number), c_short(offset_type), c_short(ctypes.sizeof(_ODBTOFS)), c_long(raw)
+        )
+        self._ret_check(ret, "cnc_wrtofs")
+
+    def _read_alarms(self) -> list:
+        """Active alarms: [{"number", "type", "axis", "message"}], [] when there are none."""
+        self._ensure_connected()
+        count = c_short(self._MAX_ALARMS)
+        msgs = (_ODBALMMSG2 * self._MAX_ALARMS)()
+        # type -1 = every alarm type
+        ret = self._fwlib.cnc_rdalmmsg2(self._handle, c_short(-1), byref(count), msgs)
+        if int(ret) in (self._EW_FUNC, self._EW_VERSION):
+            # Older series only have cnc_rdalmmsg (32-character messages).
+            count = c_short(self._MAX_ALARMS)
+            msgs = (_ODBALMMSG * self._MAX_ALARMS)()
+            ret = self._fwlib.cnc_rdalmmsg(self._handle, c_short(-1), byref(count), msgs)
+            self._ret_check(ret, "cnc_rdalmmsg")
+        else:
+            self._ret_check(ret, "cnc_rdalmmsg2")
+
+        alarms = []
+        for i in range(min(int(count.value), self._MAX_ALARMS)):
+            msg = msgs[i]
+            text = msg.alm_msg[: max(0, int(msg.msg_len))]
+            alarms.append({
+                "number": int(msg.alm_no),
+                "type": int(msg.type),
+                "axis": int(msg.axis),
+                "message": text.decode("ascii", errors="replace").strip(),
+            })
+        return alarms
+
+    def _read_t_code(self) -> int:
+        """The modal T code of the active block (cnc_modal type 108)."""
+        self._ensure_connected()
+        mdl = _ODBMDL()
+        # block 0 = the active block
+        ret = self._fwlib.cnc_modal(self._handle, c_short(self._MODAL_T_CODE), c_short(0), byref(mdl))
+        self._ret_check(ret, "cnc_modal")
+        return int(mdl.modal.aux.aux_data)
 
     def _get_filenames(self):
         # Mirrors legacy behaviour: cnc_rdprogdir returns a blob of directory data in prg_data.

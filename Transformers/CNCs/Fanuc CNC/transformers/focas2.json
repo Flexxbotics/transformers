@@ -38,6 +38,24 @@
       "length": "",
       "value": ""
     },
+    "read_servo_load": {},
+    "read_spindle_load": {
+      "spindle": ""
+    },
+    "read_feed_speed": {},
+    "read_tool_offset": {
+      "number": "",
+      "type": "",
+      "decimals": ""
+    },
+    "write_tool_offset": {
+      "number": "",
+      "type": "",
+      "value": "",
+      "decimals": ""
+    },
+    "read_alarms": {},
+    "read_current_tool": {},
     "get_filenames": {
       "directory": ""
     },
